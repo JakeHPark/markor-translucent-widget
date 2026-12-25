@@ -1,0 +1,184 @@
+name: Build patched Markor APK
+
+on:
+  push:
+    paths:
+      - .github/workflows/build-markor.yml
+      - markor-todo-widget-opacity.patch
+  workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: markor-upstream-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: gsantner/markor
+  UPSTREAM_BRANCH: master
+  # Start with the commit after this one.
+  UPSTREAM_BASE: 9924028b89da346bfff4bb8b4df140cf9c2c5813
+
+jobs:
+  check-upstream:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.next.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the next upstream commit
+        id: next
+        shell: bash
+        run: |
+          upstream_url="https://github.com/$UPSTREAM_REPO.git"
+          upstream_ref="refs/heads/$UPSTREAM_BRANCH"
+          read -r tip _ < <(git ls-remote --exit-code "$upstream_url" "$upstream_ref")
+
+          if git show-ref --verify --quiet "refs/tags/markor-$tip"; then
+            echo "Upstream tip $tip has already been built."
+            exit 0
+          fi
+
+          history="$RUNNER_TEMP/markor-history"
+          git clone --quiet --filter=blob:none --no-checkout --single-branch \
+            --branch "$UPSTREAM_BRANCH" "$upstream_url" "$history"
+          git -C "$history" merge-base --is-ancestor "$UPSTREAM_BASE" "$tip" || {
+            echo "::error::The build baseline is no longer an ancestor of upstream $UPSTREAM_BRANCH."
+            exit 1
+          }
+
+          commits=$(git -C "$history" rev-list --first-parent --reverse "$UPSTREAM_BASE..$tip")
+          while IFS= read -r sha; do
+            if [[ -n "$sha" ]] && ! git show-ref --verify --quiet "refs/tags/markor-$sha"; then
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$commits"
+
+  build:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      UPSTREAM_SHA: ${{ needs.check-upstream.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the selected Markor commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Apply the widget opacity patch
+        working-directory: upstream
+        shell: bash
+        run: |
+          patch="$GITHUB_WORKSPACE/markor-todo-widget-opacity.patch"
+          git apply --3way --check "$patch"
+          git apply --3way "$patch"
+          git diff --cached --check
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: upstream/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Read Markor's Android SDK versions
+        id: sdk
+        working-directory: upstream
+        shell: bash
+        run: |
+          platform=$(sed -nE 's/^[[:space:]]*version_compileSdk = ([0-9]+)$/\1/p' build.gradle)
+          tools=$(sed -nE 's/^[[:space:]]*version_buildTools = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' build.gradle)
+          if [[ ! "$platform" =~ ^[0-9]+$ || ! "$tools" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Could not read Markor's compile SDK and build-tools versions from build.gradle."
+            exit 1
+          fi
+          echo "packages=platforms;android-$platform build-tools;$tools" >> "$GITHUB_OUTPUT"
+          echo "build_tools=$tools" >> "$GITHUB_OUTPUT"
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: ${{ steps.sdk.outputs.packages }}
+
+      - name: Build the patched debug APK
+        working-directory: upstream
+        shell: bash
+        run: bash ./gradlew --no-daemon :app:assembleFlavorDefaultDebug
+
+      - name: Collect and verify the APK
+        id: apk
+        shell: bash
+        env:
+          BUILD_TOOLS: ${{ steps.sdk.outputs.build_tools }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          shopt -s nullglob
+          apks=(upstream/app/build/outputs/apk/flavorDefault/debug/*.apk)
+          if (( ${#apks[@]} != 1 )); then
+            echo "::error::Expected one Markor debug APK, found ${#apks[@]}."
+            exit 1
+          fi
+
+          apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          mkdir -p dist
+          apk="dist/markor-translucent-widget-${UPSTREAM_SHA:0:12}.apk"
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
+            : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}"
+            : "${ANDROID_KEY_PASSWORD:?Missing ANDROID_KEY_PASSWORD}"
+            keystore=$(mktemp)
+            trap 'rm -f -- "$keystore"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            "$apksigner" sign --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$apk" "${apks[0]}"
+            signing="Signed with the repository's keystore."
+          else
+            cp "${apks[0]}" "$apk"
+            signing="Signed with this runner's debug key. In-place updates across runs require a stable keystore."
+          fi
+          "$apksigner" verify "$apk"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "signing=$signing" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: markor-${{ env.UPSTREAM_SHA }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+      - name: Publish APK prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APK: ${{ steps.apk.outputs.path }}
+          SIGNING: ${{ steps.apk.outputs.signing }}
+        run: |
+          tag="markor-$UPSTREAM_SHA"
+          notes="Built from https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA with the To-Do widget opacity patch. $SIGNING"
+          gh release create "$tag" "$APK" --target "$GITHUB_SHA" --prerelease \
+            --title "Markor ${UPSTREAM_SHA:0:12}" --notes "$notes"
