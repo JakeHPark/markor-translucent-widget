@@ -6,6 +6,11 @@ on:
       - .github/workflows/build-markor.yml
       - markor-todo-widget-opacity.patch
   workflow_dispatch:
+    inputs:
+      rebuild_latest:
+        description: Rebuild the current upstream tip even if it already has a release
+        type: boolean
+        default: false
   schedule:
     - cron: "7,22,37,52 * * * *"
 
@@ -37,10 +42,17 @@ jobs:
       - name: Find the next upstream commit
         id: next
         shell: bash
+        env:
+          REBUILD_LATEST: ${{ inputs.rebuild_latest }}
         run: |
           upstream_url="https://github.com/$UPSTREAM_REPO.git"
           upstream_ref="refs/heads/$UPSTREAM_BRANCH"
           read -r tip _ < <(git ls-remote --exit-code "$upstream_url" "$upstream_ref")
+
+          if [[ "$REBUILD_LATEST" == "true" ]]; then
+            echo "sha=$tip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           if git show-ref --verify --quiet "refs/tags/markor-$tip"; then
             echo "Upstream tip $tip has already been built."
@@ -177,8 +189,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           APK: ${{ steps.apk.outputs.path }}
           SIGNING: ${{ steps.apk.outputs.signing }}
+          REBUILD_LATEST: ${{ inputs.rebuild_latest }}
         run: |
           tag="markor-$UPSTREAM_SHA"
+          title="Markor ${UPSTREAM_SHA:0:12}"
+          if [[ "$REBUILD_LATEST" == "true" ]]; then
+            tag="$tag-rebuild-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            title="$title (manual rebuild)"
+          fi
           notes="Built from https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA with the To-Do widget opacity patch. $SIGNING"
           gh release create "$tag" "$APK" --target "$GITHUB_SHA" --prerelease \
-            --title "Markor ${UPSTREAM_SHA:0:12}" --notes "$notes"
+            --title "$title" --notes "$notes"
