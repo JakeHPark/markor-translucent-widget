@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="markor_update_category">App updates</string>
+    <string name="markor_update_automatic_key" translatable="false">markor_fork_automatic_updates</string>
+    <string name="markor_update_automatic">Check for updates automatically</string>
+    <string name="markor_update_automatic_summary">Check GitHub once a day when you open Markor.</string>
+    <string name="markor_update_manual">Check for updates</string>
+    <string name="markor_update_available">Update available: %1$s</string>
+    <string name="markor_update_download">Download update</string>
+    <string name="markor_update_check_failed">Could not check GitHub for updates.</string>
+    <string name="markor_update_not_available">Markor is up to date.</string>
+    <string name="markor_update_downloading">Downloading update…</string>
+    <string name="markor_update_download_failed">Could not download or verify the update. Check that your app was signed by this fork.</string>
+    <string name="markor_update_install_not_allowed">Android blocked installation from Markor.</string>
+    <string name="markor_update_allow_installs">Allow installation from Markor to continue.</string>
+    <string name="markor_update_install_failed">Could not open the Android installer.</string>
+</resources>

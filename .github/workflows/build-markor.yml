@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/build-markor.yml
       - markor-todo-widget-opacity.patch
+      - markor-updater.patch
+      - updater/**
   workflow_dispatch:
     inputs:
       rebuild_latest:
@@ -49,7 +51,7 @@ jobs:
           upstream_ref="refs/heads/$UPSTREAM_BRANCH"
           read -r tip _ < <(git ls-remote --exit-code "$upstream_url" "$upstream_ref")
 
-          if [[ "$REBUILD_LATEST" == "true" ]]; then
+          if [[ "$REBUILD_LATEST" == "true" || "$GITHUB_EVENT_NAME" == "push" ]]; then
             echo "sha=$tip" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -98,14 +100,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Apply the widget opacity patch
+      - name: Apply the fork patches and set the APK version code
         working-directory: upstream
         shell: bash
         run: |
-          patch="$GITHUB_WORKSPACE/markor-todo-widget-opacity.patch"
-          git apply --3way --check "$patch"
-          git apply --3way "$patch"
+          for patch in markor-todo-widget-opacity.patch markor-updater.patch; do
+            git apply --3way "$GITHUB_WORKSPACE/$patch"
+          done
           git diff --cached --check
+          cp -R "$GITHUB_WORKSPACE/updater/." app/src/main/
+          git merge-base --is-ancestor "$UPSTREAM_BASE" "$UPSTREAM_SHA"
+          commits=$(git rev-list --first-parent --count "$UPSTREAM_BASE..$UPSTREAM_SHA")
+          # Leave room to publish fork changes against the same upstream commit.
+          fork_revision=1
+          echo "MARKOR_FORK_VERSION_CODE=$((100000 + commits * 100 + fork_revision))" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -156,7 +164,7 @@ jobs:
 
           apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
           mkdir -p dist
-          apk="dist/markor-translucent-widget-${UPSTREAM_SHA:0:12}.apk"
+          apk="dist/markor-translucent-widget-$MARKOR_FORK_VERSION_CODE-${UPSTREAM_SHA:0:12}.apk"
           if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
             : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
             : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}"
@@ -167,14 +175,21 @@ jobs:
             "$apksigner" sign --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
               --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
               --out "$apk" "${apks[0]}"
-            signing="Signed with the repository's keystore."
+            stable_signing=true
           else
             cp "${apks[0]}" "$apk"
-            signing="Signed with this runner's debug key. In-place updates across runs require a stable keystore."
+            stable_signing=false
+            echo "::warning::Only APKs signed with the repository keystore can be published for in-app updates."
           fi
           "$apksigner" verify "$apk"
           echo "path=$apk" >> "$GITHUB_OUTPUT"
-          echo "signing=$signing" >> "$GITHUB_OUTPUT"
+          aapt="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt"
+          badging=$("$aapt" dump badging "$apk")
+          if [[ "$badging" != *" versionCode='$MARKOR_FORK_VERSION_CODE' "* ]]; then
+            echo "::error::APK version code does not match the expected update version."
+            exit 1
+          fi
+          echo "stable_signing=$stable_signing" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -183,20 +198,22 @@ jobs:
           if-no-files-found: error
 
       - name: Publish APK prerelease
+        if: steps.apk.outputs.stable_signing == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           APK: ${{ steps.apk.outputs.path }}
-          SIGNING: ${{ steps.apk.outputs.signing }}
           REBUILD_LATEST: ${{ inputs.rebuild_latest }}
         run: |
           tag="markor-$UPSTREAM_SHA"
           title="Markor ${UPSTREAM_SHA:0:12}"
-          if [[ "$REBUILD_LATEST" == "true" ]]; then
+          if [[ "$REBUILD_LATEST" == "true" || "$GITHUB_EVENT_NAME" == "push" ]]; then
             tag="$tag-rebuild-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            title="$title (manual rebuild)"
+            title="$title (fork rebuild)"
           fi
-          notes="Built from https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA with the To-Do widget opacity patch. $SIGNING"
+          notes="$RUNNER_TEMP/markor-release-notes.md"
+          git -C upstream log -1 --format=%B "$UPSTREAM_SHA" > "$notes"
+          printf '\nUpstream commit: https://github.com/%s/commit/%s\n' "$UPSTREAM_REPO" "$UPSTREAM_SHA" >> "$notes"
           gh release create "$tag" "$APK" --target "$GITHUB_SHA" --prerelease \
-            --title "$title" --notes "$notes"
+            --title "$title" --notes-file "$notes"

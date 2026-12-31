@@ -1,0 +1,161 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index eb9c4f5..f3e5fae 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -27,6 +27,7 @@ android {
+ 
+         minSdkVersion rootProject.ext.version_minSdk
+         targetSdkVersion rootProject.ext.version_compileSdk
++        buildConfigField "int", "MARKOR_UPSTREAM_VERSION_CODE", versionCode.toString()
+         buildConfigField "boolean", "IS_TEST_BUILD", "false"
+         buildConfigField "boolean", "IS_GPLAY_BUILD", "false"
+         buildConfigField "String[]", "DETECTED_ANDROID_LOCALES", "${findUsedAndroidLocales()}"
+@@ -46,6 +47,10 @@ android {
+             buildConfigField "boolean", "IS_TEST_BUILD", "true"
+         }
+         flavorDefault {
++            def forkVersionCode = System.getenv("MARKOR_FORK_VERSION_CODE")
++            if (forkVersionCode != null) {
++                versionCode = Integer.parseInt(forkVersionCode)
++            }
+         }
+         flavorGplay {
+             buildConfigField "boolean", "IS_GPLAY_BUILD", "true"
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3fbc05a..8259387 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -142,6 +142,16 @@
+             android:name=".widget.TodoWidgetService"
+             android:permission="android.permission.BIND_REMOTEVIEWS" />
+ 
++        <provider
++            android:name=".update.UpdateFileProvider"
++            android:authorities="${applicationId}.markor_fork_updates"
++            android:exported="false"
++            android:grantUriPermissions="true">
++            <meta-data
++                android:name="android.support.FILE_PROVIDER_PATHS"
++                android:resource="@xml/markor_fork_update_paths" />
++        </provider>
++
+         <provider
+             android:name="androidx.core.content.FileProvider"
+             android:authorities="${applicationId}.provider"
+diff --git a/app/src/main/java/net/gsantner/markor/activity/MainActivity.java b/app/src/main/java/net/gsantner/markor/activity/MainActivity.java
+index 4edce64..9b895ec 100644
+--- a/app/src/main/java/net/gsantner/markor/activity/MainActivity.java
++++ b/app/src/main/java/net/gsantner/markor/activity/MainActivity.java
+@@ -62,6 +62,7 @@ public class MainActivity extends MarkorBaseActivity implements GsFileBrowserFra
+ 
+     public static boolean IS_DEBUG_ENABLED = false;
+ 
++    private net.gsantner.markor.update.AppUpdates _forkUpdates;
+     private BottomNavigationView _bottomNav;
+     private ViewPager2 _viewPager;
+     private SectionsPagerAdapter _sectionsAdapter;
+@@ -78,6 +79,7 @@ public class MainActivity extends MarkorBaseActivity implements GsFileBrowserFra
+     @Override
+     protected void onCreate(final Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
++        _forkUpdates = new net.gsantner.markor.update.AppUpdates(this);
+         IS_DEBUG_ENABLED |= BuildConfig.IS_TEST_BUILD;
+ 
+         try {
+@@ -333,6 +335,7 @@ public class MainActivity extends MarkorBaseActivity implements GsFileBrowserFra
+     @Override
+     public void onPostResume() {
+         super.onPostResume();
++        _forkUpdates.onResume(!IntroActivity.isFirstStart(this));
+     }
+ 
+     private void applyMainBottomTabBarAppearance() {
+@@ -626,6 +629,7 @@ public class MainActivity extends MarkorBaseActivity implements GsFileBrowserFra
+ 
+     @Override
+     protected void onPause() {
++        _forkUpdates.onPause();
+         super.onPause();
+         WrMarkorWidgetProvider.updateLauncherWidgets();
+         TodoWidgetProvider.updateTodoWidgets();
+diff --git a/app/src/main/java/net/gsantner/markor/activity/SettingsActivity.java b/app/src/main/java/net/gsantner/markor/activity/SettingsActivity.java
+index 9147cde..9a65b29 100644
+--- a/app/src/main/java/net/gsantner/markor/activity/SettingsActivity.java
++++ b/app/src/main/java/net/gsantner/markor/activity/SettingsActivity.java
+@@ -59,6 +59,26 @@ public class SettingsActivity extends MarkorBaseActivity {
+     public static int activityRetVal = RESULT.NOCHANGE;
+ 
+     protected Toolbar toolbar;
++    private net.gsantner.markor.update.AppUpdates _forkUpdates;
++
++    private net.gsantner.markor.update.AppUpdates forkUpdates() {
++        if (_forkUpdates == null) {
++            _forkUpdates = new net.gsantner.markor.update.AppUpdates(this);
++        }
++        return _forkUpdates;
++    }
++
++    @Override
++    protected void onPostResume() {
++        super.onPostResume();
++        forkUpdates().onResume(false);
++    }
++
++    @Override
++    protected void onPause() {
++        forkUpdates().onPause();
++        super.onPause();
++    }
+ 
+     @Override
+     public void onCreate(Bundle b) {
+@@ -146,6 +166,13 @@ public class SettingsActivity extends MarkorBaseActivity {
+             return R.xml.preferences_master;
+         }
+ 
++        @Override
++        protected void afterOnCreate(Bundle savedInstanceState, Context context) {
++            SettingsActivity activity = (SettingsActivity) requireActivity();
++            Preference check = findPreference("markor_fork_manual_update");
++            activity.forkUpdates().bindCheckPreference(check);
++        }
++
+         @Override
+         public String getFragmentTag() {
+             return TAG;
+diff --git a/app/src/main/java/net/gsantner/markor/model/AppSettings.java b/app/src/main/java/net/gsantner/markor/model/AppSettings.java
+index ce7d21d..7bb6bd0 100644
+--- a/app/src/main/java/net/gsantner/markor/model/AppSettings.java
++++ b/app/src/main/java/net/gsantner/markor/model/AppSettings.java
+@@ -351,9 +351,9 @@ public class AppSettings extends GsSharedPreferencesPropertyBackend {
+     public boolean isAppCurrentVersionFirstStart(boolean doSet) {
+         int value = getInt(R.string.pref_key__app_first_start_current_version, -1);
+         if (doSet) {
+-            setInt(R.string.pref_key__app_first_start_current_version, BuildConfig.VERSION_CODE);
++            setInt(R.string.pref_key__app_first_start_current_version, BuildConfig.MARKOR_UPSTREAM_VERSION_CODE);
+         }
+-        return value != BuildConfig.VERSION_CODE;
++        return value != BuildConfig.MARKOR_UPSTREAM_VERSION_CODE;
+     }
+ 
+     public float getEditorLineSpacing() {
+diff --git a/app/src/main/res/xml/preferences_master.xml b/app/src/main/res/xml/preferences_master.xml
+index 24f03e5..fd7d91b 100644
+--- a/app/src/main/res/xml/preferences_master.xml
++++ b/app/src/main/res/xml/preferences_master.xml
+@@ -693,4 +693,15 @@
+             android:title="@string/language" />
+     </PreferenceCategory>
+ 
++    <PreferenceCategory android:title="@string/markor_update_category">
++        <SwitchPreferenceCompat
++            android:defaultValue="true"
++            android:key="@string/markor_update_automatic_key"
++            android:summary="@string/markor_update_automatic_summary"
++            android:title="@string/markor_update_automatic" />
++        <Preference
++            android:key="markor_fork_manual_update"
++            android:title="@string/markor_update_manual" />
++    </PreferenceCategory>
++
+ </PreferenceScreen> <!-- Screen -->
