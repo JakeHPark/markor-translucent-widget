@@ -1,0 +1,78 @@
+name: Check for new Markor commits
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: markor-upstream-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM_REPO: gsantner/markor
+      UPSTREAM_BRANCH: master
+      # Start with the commit after this one.
+      UPSTREAM_BASE: 9924028b89da346bfff4bb8b4df140cf9c2c5813
+    steps:
+      - name: Dispatch a build only for a new upstream commit
+        shell: bash
+        run: |
+          active=$(gh run list --workflow build-markor.yml \
+            --limit 20 --json status --jq 'any(.[]; .status != "completed")')
+          if [[ "$active" == "true" ]]; then
+            echo "A Markor build is already queued or running."
+            exit 0
+          fi
+
+          upstream_url="$GITHUB_SERVER_URL/$UPSTREAM_REPO.git"
+          downstream_url="$GITHUB_SERVER_URL/$GH_REPO.git"
+          read -r tip _ < <(git ls-remote --exit-code "$upstream_url" "refs/heads/$UPSTREAM_BRANCH")
+
+          refs=$(git ls-remote --tags --refs "$downstream_url" 'refs/tags/markor-*')
+          declare -A published=()
+          while read -r _ ref; do
+            if [[ "$ref" =~ ^refs/tags/markor-([0-9a-f]{40})(-rebuild-.*)?$ ]]; then
+              published["${BASH_REMATCH[1]}"]=1
+            fi
+          done <<< "$refs"
+
+          if [[ -n "${published[$tip]:-}" ]]; then
+            echo "Upstream tip $tip has already been built."
+            exit 0
+          fi
+
+          history="$RUNNER_TEMP/markor-history"
+          git clone --quiet --filter=blob:none --no-checkout --single-branch \
+            --branch "$UPSTREAM_BRANCH" "$upstream_url" "$history"
+          git -C "$history" merge-base --is-ancestor "$UPSTREAM_BASE" "$tip" || {
+            echo "::error::The build baseline is no longer an ancestor of upstream $UPSTREAM_BRANCH."
+            exit 1
+          }
+
+          # Pick the oldest pending commit after the latest published ancestor.
+          commits=$(git -C "$history" rev-list --first-parent "$UPSTREAM_BASE..$tip")
+          next=""
+          while read -r sha; do
+            if [[ -z "$sha" || -n "${published[$sha]:-}" ]]; then
+              break
+            fi
+            next=$sha
+          done <<< "$commits"
+
+          if [[ -n "$next" ]]; then
+            echo "Dispatching the APK build for upstream commit $next."
+            gh workflow run build-markor.yml --ref "$GITHUB_REF_NAME" -f "upstream_sha=$next"
+          else
+            echo "There are no new upstream commits."
+          fi

@@ -1,20 +1,12 @@
 name: Build patched Markor APK
 
 on:
-  push:
-    paths:
-      - .github/workflows/build-markor.yml
-      - markor-todo-widget-opacity.patch
-      - markor-updater.patch
-      - updater/**
   workflow_dispatch:
     inputs:
-      rebuild_latest:
-        description: Rebuild the current upstream tip even if it already has a release
-        type: boolean
-        default: false
-  schedule:
-    - cron: "7,22,37,52 * * * *"
+      upstream_sha:
+        description: Unreleased upstream Markor commit selected by the upstream check
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -34,48 +26,33 @@ jobs:
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.next.outputs.sha }}
+      sha: ${{ steps.verify.outputs.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Find the next upstream commit
-        id: next
+      - name: Verify the selected commit is still unreleased
+        id: verify
         shell: bash
         env:
-          REBUILD_LATEST: ${{ inputs.rebuild_latest }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
         run: |
-          upstream_url="https://github.com/$UPSTREAM_REPO.git"
-          upstream_ref="refs/heads/$UPSTREAM_BRANCH"
-          read -r tip _ < <(git ls-remote --exit-code "$upstream_url" "$upstream_ref")
-
-          if [[ "$REBUILD_LATEST" == "true" || "$GITHUB_EVENT_NAME" == "push" ]]; then
-            echo "sha=$tip" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if git show-ref --verify --quiet "refs/tags/markor-$tip"; then
-            echo "Upstream tip $tip has already been built."
-            exit 0
-          fi
-
-          history="$RUNNER_TEMP/markor-history"
-          git clone --quiet --filter=blob:none --no-checkout --single-branch \
-            --branch "$UPSTREAM_BRANCH" "$upstream_url" "$history"
-          git -C "$history" merge-base --is-ancestor "$UPSTREAM_BASE" "$tip" || {
-            echo "::error::The build baseline is no longer an ancestor of upstream $UPSTREAM_BRANCH."
+          if [[ ! "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full upstream commit SHA."
             exit 1
-          }
+          fi
 
-          commits=$(git -C "$history" rev-list --first-parent --reverse "$UPSTREAM_BASE..$tip")
-          while IFS= read -r sha; do
-            if [[ -n "$sha" ]] && ! git show-ref --verify --quiet "refs/tags/markor-$sha"; then
-              echo "sha=$sha" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$commits"
+          if [[ "$UPSTREAM_SHA" == "$UPSTREAM_BASE" ]]; then
+            echo "The upstream baseline is already accounted for."
+            exit 0
+          fi
+
+          tag="refs/tags/markor-$UPSTREAM_SHA"
+          published=$(git ls-remote --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "$tag" "$tag-rebuild-*")
+          if [[ -n "$published" ]]; then
+            echo "Upstream commit $UPSTREAM_SHA already has a tag."
+            exit 0
+          fi
+
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check-upstream
@@ -104,12 +81,13 @@ jobs:
         working-directory: upstream
         shell: bash
         run: |
+          git merge-base --is-ancestor "$UPSTREAM_BASE" "$UPSTREAM_SHA"
+          git merge-base --is-ancestor "$UPSTREAM_SHA" "origin/$UPSTREAM_BRANCH"
           for patch in markor-todo-widget-opacity.patch markor-updater.patch; do
             git apply --3way "$GITHUB_WORKSPACE/$patch"
           done
           git diff --cached --check
           cp -R "$GITHUB_WORKSPACE/updater/." app/src/main/
-          git merge-base --is-ancestor "$UPSTREAM_BASE" "$UPSTREAM_SHA"
           commits=$(git rev-list --first-parent --count "$UPSTREAM_BASE..$UPSTREAM_SHA")
           # Leave room to publish fork changes against the same upstream commit.
           fork_revision=1
@@ -204,14 +182,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           APK: ${{ steps.apk.outputs.path }}
-          REBUILD_LATEST: ${{ inputs.rebuild_latest }}
         run: |
           tag="markor-$UPSTREAM_SHA"
           title="Markor ${UPSTREAM_SHA:0:12}"
-          if [[ "$REBUILD_LATEST" == "true" || "$GITHUB_EVENT_NAME" == "push" ]]; then
-            tag="$tag-rebuild-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            title="$title (fork rebuild)"
-          fi
           notes="$RUNNER_TEMP/markor-release-notes.md"
           git -C upstream log -1 --format=%B "$UPSTREAM_SHA" > "$notes"
           printf '\nUpstream commit: https://github.com/%s/commit/%s\n' "$UPSTREAM_REPO" "$UPSTREAM_SHA" >> "$notes"

@@ -17,6 +17,13 @@ The updater works with APKs signed by this fork's release key. If you already
 have a build from before this feature was added, install the new APK manually
 once to get the updater.
 
+## Automatic builds
+
+A scheduled workflow checks Markor’s upstream branch every 15 minutes and
+starts an APK build only for a new commit. Fork pushes do not trigger APK
+builds. Use **Check for new Markor commits** in GitHub Actions to check
+immediately.
+
 ## License
 
 The original contributions in this repository are licensed under the
